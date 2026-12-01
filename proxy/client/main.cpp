@@ -159,7 +159,8 @@ bool pump_tunnel(Tunnel& tunnel)
 }
 
 bool read_control(LIBSSH2_CHANNEL* control, proxy::LineBuffer& lines,
-                  Clock::time_point& last_pong, std::string& error)
+                  Clock::time_point& last_pong, bool& endpoint_ready,
+                  std::string& error)
 {
     char buffer[2048];
     for(;;) {
@@ -172,6 +173,12 @@ bool read_control(LIBSSH2_CHANNEL* control, proxy::LineBuffer& lines,
             std::string line;
             while(lines.next(line)) {
                 if(line.rfind("PONG ", 0) == 0) last_pong = Clock::now();
+                else if(line == "READY 1") endpoint_ready = true;
+                else if(line == "READY 0") endpoint_ready = false;
+                else {
+                    error = "unexpected relay control message";
+                    return false;
+                }
             }
             continue;
         }
@@ -235,9 +242,38 @@ int run(const std::string& config_path)
     proxy::LineBuffer control_lines;
     auto last_ping = Clock::now();
     auto last_pong = Clock::now();
+    bool endpoint_ready = false;
+
+    std::cout << "waiting for endpoint registration\n";
+    const auto ready_deadline =
+        Clock::now() + std::chrono::seconds(config.heartbeat_timeout);
+    while(!stop_requested && !endpoint_ready) {
+        if(!read_control(control, control_lines, last_pong, endpoint_ready,
+                         error)) {
+            throw std::runtime_error(error);
+        }
+        const auto now = Clock::now();
+        if(now - last_ping >= std::chrono::seconds(config.heartbeat_interval)) {
+            const auto value = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   now.time_since_epoch()).count();
+            if(!proxy::ssh2_write_line(ssh, control,
+                                       "PING " + std::to_string(value) + "\n", error)) {
+                throw std::runtime_error(error);
+            }
+            last_ping = now;
+        }
+        if(now >= ready_deadline ||
+           now - last_pong >= std::chrono::seconds(config.heartbeat_timeout)) {
+            throw std::runtime_error("endpoint did not become ready");
+        }
+        Sleep(5);
+    }
+    if(stop_requested) return 0;
+    std::cout << "endpoint ready\n";
 
     while(!stop_requested) {
-        if(!read_control(control, control_lines, last_pong, error)) {
+        if(!read_control(control, control_lines, last_pong, endpoint_ready,
+                         error)) {
             throw std::runtime_error(error);
         }
 
@@ -256,6 +292,7 @@ int run(const std::string& config_path)
         }
 
         for(auto& listener : listeners) {
+            if(!endpoint_ready) break;
             for(;;) {
                 SOCKET accepted = accept(listener.socket, nullptr, nullptr);
                 if(accepted == INVALID_SOCKET) {

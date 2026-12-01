@@ -247,6 +247,12 @@ public:
         return value;
     }
 
+    bool endpoint_ready()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return endpoint_ready_;
+    }
+
 private:
     const proxy::Config& config_;
     std::mutex mutex_;
@@ -267,6 +273,7 @@ struct ChannelContext {
     proxy::ByteQueue output;
     std::shared_ptr<Tunnel> tunnel;
     Clock::time_point last_ping = Clock::now();
+    int advertised_ready = -1;
 };
 
 bool parse_words(const std::string& line, std::vector<std::string>& words)
@@ -412,6 +419,16 @@ bool process_channel(ChannelContext& context, Side side, RelayState& relay,
     }
 
     if(context.kind == ChannelKind::control) {
+        if(side == Side::access) {
+            const int ready = relay.endpoint_ready() ? 1 : 0;
+            if(context.advertised_ready != ready) {
+                if(!context.output.append(std::string("READY ") +
+                                          (ready ? "1\n" : "0\n"))) {
+                    return false;
+                }
+                context.advertised_ready = ready;
+            }
+        }
         if(side == Side::endpoint) {
             for(;;) {
                 auto command = relay.next_endpoint_command();
