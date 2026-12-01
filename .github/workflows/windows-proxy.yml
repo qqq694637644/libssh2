@@ -68,6 +68,12 @@ jobs:
           Write-Host "endpoint_host=$endpointHost"
           Write-Host "dll=$dll"
 
+      - name: Smoke-test normal libssh2 DLL API
+        shell: pwsh
+        run: |
+          python -c "import ctypes,sys; p=sys.argv[1]; d=ctypes.CDLL(p); d.libssh2_version.argtypes=[ctypes.c_int]; d.libssh2_version.restype=ctypes.c_char_p; print(d.libssh2_version(0).decode()); assert d.libssh2_init(0)==0; d.libssh2_session_init_ex.argtypes=[ctypes.c_void_p]*4; d.libssh2_session_init_ex.restype=ctypes.c_void_p; s=d.libssh2_session_init_ex(None,None,None,None); assert s; d.libssh2_session_free.argtypes=[ctypes.c_void_p]; assert d.libssh2_session_free(s)==0; d.libssh2_exit(); assert getattr(d,'libssh2_proxy_start'); assert getattr(d,'libssh2_proxy_stop'); assert getattr(d,'libssh2_proxy_get_status'); assert getattr(d,'libssh2_proxy_last_error')" $env:LIBSSH2_DLL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Three-end integration test
         shell: pwsh
         run: |

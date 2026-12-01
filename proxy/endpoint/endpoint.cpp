@@ -200,6 +200,8 @@ bool handle_open(const proxy::Config& config,
         closesocket(target);
         return false;
     }
+    std::cerr << "endpoint OPEN " << words[1] << " mapping=" << words[2]
+              << " target=127.0.0.1:" << mapping->second << "\n";
 
     auto tunnel = std::make_unique<Tunnel>();
     tunnel->id = words[1];
@@ -213,6 +215,7 @@ bool handle_open(const proxy::Config& config,
                                "FAIL " + tunnel->id + "\n", ignored);
         return true;
     }
+    std::cerr << "endpoint ATTACH " << tunnel->id << "\n";
     tunnels.push_back(std::move(tunnel));
     return true;
 }
@@ -282,6 +285,7 @@ void worker_main(std::string config_path)
         if(!proxy::ssh2_write_line(ssh, control, "READY\n", error)) {
             throw std::runtime_error(error);
         }
+        std::cerr << "endpoint registration sent; waiting for READY OK\n";
 
         proxy::LineBuffer control_lines;
         auto last_ping = Clock::now();
@@ -308,6 +312,7 @@ void worker_main(std::string config_path)
                                 words[1] == "OK") {
                             relay_ready = true;
                             runtime.status = LIBSSH2_PROXY_RUNNING;
+                            std::cerr << "endpoint READY OK\n";
                         }
                         else if(!words.empty() && words[0] == "OPEN") {
                             if(!relay_ready) {

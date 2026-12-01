@@ -42,7 +42,7 @@ def roundtrip(port: int, index: int) -> None:
                 f"payload mismatch on port {port}: {len(received)}/{len(payload)}"
             )
     except Exception as exc:
-        errors.append(str(exc))
+        errors.append(f"port={port} connection={index}: {exc}")
 
 threads = []
 for port in ports:

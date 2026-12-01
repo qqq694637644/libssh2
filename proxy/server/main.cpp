@@ -72,6 +72,11 @@ void ensure_host_key(const std::string& path)
 
 enum class Side { access, endpoint };
 
+const char* side_name(Side side)
+{
+    return side == Side::access ? "access" : "endpoint";
+}
+
 struct Tunnel {
     explicit Tunnel(std::string tunnel_id, std::string service)
         : id(std::move(tunnel_id)), mapping(std::move(service)),
@@ -125,6 +130,7 @@ public:
         const auto approved = config_.mappings.find(name);
         if(approved == config_.mappings.end() || approved->second != port) return false;
         registered_.insert(name);
+        std::cerr << "relay registered mapping " << name << ':' << port << "\n";
         return true;
     }
 
@@ -133,6 +139,8 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if(registered_.size() != config_.mappings.size()) return false;
         endpoint_ready_ = true;
+        std::cerr << "relay endpoint registration ready (" << registered_.size()
+                  << " mappings)\n";
         return true;
     }
 
@@ -149,6 +157,7 @@ public:
         auto tunnel = std::make_shared<Tunnel>(id, mapping);
         tunnels_.emplace(id, tunnel);
         endpoint_commands_.push_back("OPEN " + id + " " + mapping + "\n");
+        std::cerr << "relay OPEN " << id << " mapping=" << mapping << "\n";
         return tunnel;
     }
 
@@ -162,6 +171,7 @@ public:
             if(it->second->closed || it->second->endpoint_present) return {};
             it->second->endpoint_present = true;
         }
+        std::cerr << "relay ATTACH " << id << "\n";
         return it->second;
     }
 
@@ -323,6 +333,7 @@ bool initialize_channel(ChannelContext& context, Side side,
         (side == Side::endpoint && words[1] == "endpoint"))) {
         context.kind = ChannelKind::control;
         context.last_ping = Clock::now();
+        std::cerr << "relay control channel ready: " << side_name(side) << "\n";
         return true;
     }
 
@@ -456,7 +467,13 @@ bool authenticate(ssh_session session, const proxy::Config& config,
                 side = requested;
                 const int result = ssh_message_auth_reply_success(message, 0);
                 ssh_message_free(message);
-                return result == SSH_OK;
+                if(result == SSH_OK) {
+                    std::cerr << "relay authenticated role: "
+                              << side_name(requested) << "\n";
+                    return true;
+                }
+                relay.release_role(requested);
+                return false;
             }
         }
         ssh_message_reply_default(message);

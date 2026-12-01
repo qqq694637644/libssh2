@@ -280,6 +280,8 @@ int run(const std::string& config_path)
                     std::cerr << "connection rejected: " << error << "\n";
                     continue;
                 }
+                std::cerr << "client OPEN " << tunnel->id
+                          << " mapping=" << tunnel->mapping << "\n";
                 tunnels.push_back(std::move(tunnel));
             }
         }
