@@ -379,7 +379,7 @@ bool initialize_channel(ChannelContext& context, Side side,
     return false;
 }
 
-bool flush_output(ChannelContext& context)
+bool flush_output(ChannelContext& context, ssh_session session)
 {
     while(!context.output.empty()) {
         const int written = ssh_channel_write(
@@ -396,7 +396,7 @@ bool flush_output(ChannelContext& context)
     // buffer while a nonblocking socket flush is still pending. Keep driving
     // that transport buffer on every relay iteration so a quiet channel does
     // not leave its final packet stranded indefinitely.
-    const int flushed = ssh_channel_flush(context.channel);
+    const int flushed = ssh_blocking_flush(session, 0);
     if(flushed == SSH_ERROR) return false;
     return true;
 }
@@ -476,7 +476,7 @@ bool process_channel(ChannelContext& context, Side side, RelayState& relay,
         if(relay.closed(context.tunnel) && context.output.empty()) return false;
     }
 
-    if(!flush_output(context)) return false;
+    if(!flush_output(context, ssh_channel_get_session(context.channel))) return false;
     if(ssh_channel_is_closed(context.channel) || ssh_channel_is_eof(context.channel)) {
         return false;
     }
