@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: BSD-3-Clause
+name: Windows proxy preflight
+'on':
+  push:
+    branches:
+      - gpt/windows-ssh-proxy
+    paths:
+      - 'proxy/**'
+      - '.github/workflows/windows-proxy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build offline policy tests
+        shell: pwsh
+        run: |
+          cmake -S proxy -B build-policy -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-policy --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-policy -C Release --output-on-failure --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  dependency:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned vcpkg
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: microsoft/vcpkg
+          ref: ed403b337098c6dab8fbdf4dfdba9ec89612eb27
+          path: .ci-vcpkg
+          persist-credentials: false
+      - name: Bootstrap and configure static dependencies
+        shell: pwsh
+        run: |
+          & .ci-vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolchain = Join-Path $PWD '.ci-vcpkg/scripts/buildsystems/vcpkg.cmake'
+          cmake -S proxy -B build-probe -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DPROXY_DEPENDENCY_PROBE=ON '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and run dependency probe
+        shell: pwsh
+        run: |
+          cmake --build build-probe --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-probe -C Release --output-on-failure --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Inspect dependency probe
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          $report = & $dumpbin /dependents build-probe/Release/proxy_dependency_probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report
+          if ($report -match '(?i)^\s*(libssh|ssh|libcrypto|libssl|vcruntime|msvcp)[^\s]*\.dll\s*$') {
+            throw 'Unexpected dynamic third-party or MSVC runtime dependency'
+          }
