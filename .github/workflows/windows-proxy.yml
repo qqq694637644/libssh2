@@ -152,8 +152,7 @@ jobs:
             if ($endpoint.ExitCode -ne 0) { throw "endpoint restart did not stop cleanly: $(Get-Content runtime/endpoint2.err -Raw)" }
             $endpoint = $null
 
-            Stop-Process -Id $server.Id -Force
-            Wait-Process -Id $server.Id -Timeout 5
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
             try { Wait-Process -Id $client.Id -Timeout 10 -ErrorAction Stop } catch { throw 'client did not exit after relay disconnect' }
             $client.Refresh()
             if ($client.ExitCode -eq 0) { throw 'client relay-disconnect exit should report failure' }
@@ -195,6 +194,8 @@ jobs:
 
           $libsshCopyright = Get-ChildItem build-proxy/vcpkg_installed -Recurse -File -Filter copyright | Where-Object { $_.FullName -match '[\\/]share[\\/]libssh[\\/]copyright$' } | Select-Object -First 1
           if ($libsshCopyright) { Copy-Item $libsshCopyright.FullName dist/licenses/libssh-copyright.txt }
+          $opensslCopyright = Get-ChildItem build-proxy/vcpkg_installed -Recurse -File -Filter copyright | Where-Object { $_.FullName -match '[\\/]share[\\/]openssl[\\/]copyright$' } | Select-Object -First 1
+          if ($opensslCopyright) { Copy-Item $opensslCopyright.FullName dist/licenses/openssl-copyright.txt }
 
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
