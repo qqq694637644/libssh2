@@ -27,3 +27,10 @@ transport enforces this policy. The optional dependency probe initializes and
 frees libssh and libssh2 objects without listening or dialing. Static linking
 and libssh's LGPL-2.1-only license implications must be reviewed before any
 distribution of a linked executable.
+
+The dependency build additionally includes a test-only loopback SSH authentication
+fixture. It generates a disposable server identity, accepts exactly one
+connection per case on an ephemeral localhost port, and checks valid/invalid
+passwords and a mismatched host fingerprint. The test never opens SSH channels,
+forwards traffic, executes commands, accepts remote endpoints, or persists keys.
+It is not a production authentication or relay implementation.
