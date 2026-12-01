@@ -389,9 +389,15 @@ bool flush_output(ChannelContext& context)
             context.output.consume(static_cast<std::size_t>(written));
             continue;
         }
-        if(written == SSH_AGAIN) return true;
+        if(written == SSH_AGAIN) break;
         return false;
     }
+    // ssh_channel_write() may accept bytes into libssh's session output
+    // buffer while a nonblocking socket flush is still pending. Keep driving
+    // that transport buffer on every relay iteration so a quiet channel does
+    // not leave its final packet stranded indefinitely.
+    const int flushed = ssh_channel_flush(context.channel);
+    if(flushed == SSH_ERROR) return false;
     return true;
 }
 
