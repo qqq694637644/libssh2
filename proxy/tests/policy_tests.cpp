@@ -13,9 +13,6 @@ std::string config(Role role, const std::string& mappings,
                    const std::string& token = std::string(32, 't'))
 {
     std::string text = "[auth]\ntoken=" + token + "\n";
-    if(role != Role::relay) {
-        text += "server_fingerprint=" + std::string(64, 'a') + "\n";
-    }
     return text + "[network]\naddress=127.0.0.1\nport=22022\n"
                   "[mappings]\n" + mappings;
 }
@@ -78,11 +75,6 @@ int main()
         reject([&] { parse(config(Role::access, "alpha=42001\nbeta=42001\n"), Role::access); }, "duplicate port");
         reject([&] { parse(config(Role::access, "alpha=65536\n"), Role::access); }, "invalid port");
         reject([&] { parse(config(Role::access, "alpha=42001\n[heartbeat]\ninterval=60\ntimeout=45\n"), Role::access); }, "invalid heartbeat");
-        reject([&] {
-            auto text = config(Role::access, "alpha=42001\n");
-            text.replace(text.find(std::string(64, 'a')), 64, "bad");
-            parse(text, Role::access);
-        }, "untrusted fingerprint format");
         reject([&] {
             auto text = config(Role::access, "alpha=42001\n");
             text.replace(text.find("127.0.0.1"), 9, "0.0.0.0");

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
-name: Windows proxy preflight
+name: Windows proxy transport
+
 'on':
   push:
     branches:
@@ -13,30 +14,14 @@ permissions:
   contents: read
 
 jobs:
-  policy:
+  build-test:
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build offline policy tests
-        shell: pwsh
-        run: |
-          cmake -S proxy -B build-policy -G "Visual Studio 17 2022" -A x64
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-policy --config Release --parallel
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build-policy -C Release --output-on-failure --verbose
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  dependency:
-    runs-on: windows-2022
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
       - name: Fetch pinned vcpkg
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,30 +29,191 @@ jobs:
           ref: ed403b337098c6dab8fbdf4dfdba9ec89612eb27
           path: .ci-vcpkg
           persist-credentials: false
-      - name: Bootstrap and configure static dependencies
+
+      - name: Configure static Windows build
         shell: pwsh
         run: |
           & .ci-vcpkg/bootstrap-vcpkg.bat -disableMetrics
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $toolchain = Join-Path $PWD '.ci-vcpkg/scripts/buildsystems/vcpkg.cmake'
-          cmake -S proxy -B build-probe -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DPROXY_DEPENDENCY_PROBE=ON '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+          cmake -S proxy -B build-proxy -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows -DPROXY_DEPENDENCY_PROBE=ON '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and run dependency probe
+
+      - name: Build and run unit fixtures
         shell: pwsh
         run: |
-          cmake --build build-probe --config Release --parallel
+          cmake --build build-proxy --config Release --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build-probe -C Release --output-on-failure --verbose
+          ctest --test-dir build-proxy -C Release --output-on-failure --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Inspect dependency probe
+
+      - name: Locate build outputs
         shell: pwsh
         run: |
+          function Find-One([string]$name) {
+            $items = @(Get-ChildItem build-proxy -Recurse -File -Filter $name | Where-Object { $_.FullName -match '[\\/]Release[\\/]' })
+            if ($items.Count -lt 1) { throw "Missing build output: $name" }
+            return $items[0].FullName
+          }
+          $server = Find-One 'server.exe'
+          $client = Find-One 'client.exe'
+          $endpointHost = Find-One 'endpoint_host.exe'
+          $dll = Find-One 'libssh2.dll'
+          "SERVER_EXE=$server" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CLIENT_EXE=$client" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "ENDPOINT_HOST=$endpointHost" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "LIBSSH2_DLL=$dll" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "server=$server"
+          Write-Host "client=$client"
+          Write-Host "endpoint_host=$endpointHost"
+          Write-Host "dll=$dll"
+
+      - name: Three-end integration test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force runtime | Out-Null
+          $token = '0123456789abcdefghijklmnopqrstuvwxyzABCD'
+          $serverConfig = Join-Path $PWD 'runtime/server.ini'
+          $clientConfig = Join-Path $PWD 'runtime/client.ini'
+          $forwardConfig = Join-Path $PWD 'runtime/forward.ini'
+          $badConfig = Join-Path $PWD 'runtime/client-bad.ini'
+
+          @(
+            '[auth]', "token=$token", '',
+            '[network]', 'address=127.0.0.1', 'port=22022', '',
+            '[mappings]', 'alpha=41001', 'beta=41002', '',
+            '[heartbeat]', 'interval=5', 'timeout=15'
+          ) | Set-Content -Encoding ascii $serverConfig
+          @(
+            '[auth]', "token=$token", '',
+            '[network]', 'address=127.0.0.1', 'port=22022', '',
+            '[mappings]', 'alpha=42001', 'beta=42002', '',
+            '[heartbeat]', 'interval=5', 'timeout=15'
+          ) | Set-Content -Encoding ascii $clientConfig
+          @(
+            '[auth]', "token=$token", '',
+            '[network]', 'address=127.0.0.1', 'port=22022', '',
+            '[mappings]', 'alpha=41001', 'beta=41002', '',
+            '[heartbeat]', 'interval=5', 'timeout=15'
+          ) | Set-Content -Encoding ascii $forwardConfig
+          @(
+            '[auth]', 'token=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ', '',
+            '[network]', 'address=127.0.0.1', 'port=22022', '',
+            '[mappings]', 'alpha=42901', '',
+            '[heartbeat]', 'interval=5', 'timeout=15'
+          ) | Set-Content -Encoding ascii $badConfig
+
+          $server = $null
+          $client = $null
+          $echo = $null
+          $endpoint = $null
+          try {
+            $echo = Start-Process python -ArgumentList @('proxy/tests/echo_server.py', '--port', '41001', '--port', '41002') -PassThru -RedirectStandardOutput runtime/echo.out -RedirectStandardError runtime/echo.err
+            $server = Start-Process -FilePath $env:SERVER_EXE -ArgumentList @($serverConfig) -PassThru -RedirectStandardOutput runtime/server.out -RedirectStandardError runtime/server.err
+            Start-Sleep -Seconds 2
+            if ($server.HasExited) { throw "server exited early: $(Get-Content runtime/server.err -Raw)" }
+
+            $bad = Start-Process -FilePath $env:CLIENT_EXE -ArgumentList @($badConfig) -PassThru -RedirectStandardOutput runtime/bad.out -RedirectStandardError runtime/bad.err
+            try { Wait-Process -Id $bad.Id -Timeout 10 -ErrorAction Stop } catch { Stop-Process -Id $bad.Id -Force -ErrorAction SilentlyContinue; throw 'bad-token client did not exit' }
+            $bad.Refresh()
+            if ($bad.ExitCode -eq 0) { throw 'bad-token client unexpectedly authenticated' }
+
+            $stop1 = Join-Path $PWD 'runtime/endpoint-stop-1'
+            Remove-Item $stop1 -ErrorAction SilentlyContinue
+            $endpoint = Start-Process -FilePath $env:ENDPOINT_HOST -ArgumentList @($env:LIBSSH2_DLL, $forwardConfig, $stop1) -PassThru -RedirectStandardOutput runtime/endpoint1.out -RedirectStandardError runtime/endpoint1.err
+            Start-Sleep -Seconds 2
+            $endpoint.Refresh()
+            if ($endpoint.HasExited) { throw "endpoint exited early: $(Get-Content runtime/endpoint1.err -Raw)" }
+
+            $client = Start-Process -FilePath $env:CLIENT_EXE -ArgumentList @($clientConfig) -PassThru -RedirectStandardOutput runtime/client.out -RedirectStandardError runtime/client.err
+            python proxy/tests/integration_client.py 42001 42002
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Set-Content -Encoding ascii $stop1 'stop'
+            Wait-Process -Id $endpoint.Id -Timeout 10
+            $endpoint.Refresh()
+            if ($endpoint.ExitCode -ne 0) { throw "endpoint did not stop cleanly: $(Get-Content runtime/endpoint1.err -Raw)" }
+            $server.Refresh()
+            if ($server.HasExited) { throw 'relay must remain running after endpoint disconnect' }
+
+            $stop2 = Join-Path $PWD 'runtime/endpoint-stop-2'
+            Remove-Item $stop2 -ErrorAction SilentlyContinue
+            $endpoint = Start-Process -FilePath $env:ENDPOINT_HOST -ArgumentList @($env:LIBSSH2_DLL, $forwardConfig, $stop2) -PassThru -RedirectStandardOutput runtime/endpoint2.out -RedirectStandardError runtime/endpoint2.err
+            Start-Sleep -Seconds 2
+            $endpoint.Refresh()
+            if ($endpoint.HasExited) { throw "endpoint restart failed: $(Get-Content runtime/endpoint2.err -Raw)" }
+            python proxy/tests/integration_client.py 42001 42002
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Set-Content -Encoding ascii $stop2 'stop'
+            Wait-Process -Id $endpoint.Id -Timeout 10
+            $endpoint.Refresh()
+            if ($endpoint.ExitCode -ne 0) { throw "endpoint restart did not stop cleanly: $(Get-Content runtime/endpoint2.err -Raw)" }
+            $endpoint = $null
+
+            Stop-Process -Id $server.Id -Force
+            Wait-Process -Id $server.Id -Timeout 5
+            try { Wait-Process -Id $client.Id -Timeout 10 -ErrorAction Stop } catch { throw 'client did not exit after relay disconnect' }
+            $client.Refresh()
+            if ($client.ExitCode -eq 0) { throw 'client relay-disconnect exit should report failure' }
+            Write-Host 'Three-end integration test passed.'
+          }
+          finally {
+            foreach ($process in @($endpoint, $client, $server, $echo)) {
+              if ($null -ne $process) {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+      - name: Package and inspect binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist/bin, dist/config, dist/include, dist/licenses | Out-Null
+          Copy-Item $env:SERVER_EXE dist/bin/server.exe
+          Copy-Item $env:CLIENT_EXE dist/bin/client.exe
+          Copy-Item $env:ENDPOINT_HOST dist/bin/endpoint_host.exe
+          Copy-Item $env:LIBSSH2_DLL dist/bin/libssh2.dll
+          Copy-Item proxy/config/*.ini dist/config/
+          Copy-Item proxy/endpoint/libssh2_proxy.h dist/include/
+          Copy-Item proxy/README.md dist/
+          Copy-Item PLAN.md dist/
+          Copy-Item COPYING dist/licenses/libssh2-COPYING.txt
+
+          $libsshCopyright = Get-ChildItem build-proxy/vcpkg_installed -Recurse -File -Filter copyright | Where-Object { $_.FullName -match '[\\/]share[\\/]libssh[\\/]copyright$' } | Select-Object -First 1
+          if ($libsshCopyright) { Copy-Item $libsshCopyright.FullName dist/licenses/libssh-copyright.txt }
+
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
           if (-not $dumpbin) { throw 'dumpbin not found' }
-          $report = & $dumpbin /dependents build-probe/Release/proxy_dependency_probe.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $report
-          if ($report -match '(?i)^\s*(libssh|ssh|libcrypto|libssl|vcruntime|msvcp)[^\s]*\.dll\s*$') {
-            throw 'Unexpected dynamic third-party or MSVC runtime dependency'
+
+          foreach ($binary in @('server.exe', 'client.exe', 'endpoint_host.exe', 'libssh2.dll')) {
+            $path = Join-Path 'dist/bin' $binary
+            $report = & $dumpbin /dependents $path
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $report | Set-Content "dist/$binary-dependents.txt"
+            if ($report -match '(?im)^\s*(libssh|ssh|libcrypto|libssl|vcruntime|msvcp)[^\s]*\.dll\s*$') {
+              throw "Unexpected dynamic third-party or MSVC runtime dependency in $binary"
+            }
           }
+
+          $headers = & $dumpbin /headers dist/bin/libssh2.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $headers | Set-Content dist/libssh2-pe-headers.txt
+          $tls = $headers | Select-String 'Thread Storage Directory' | Select-Object -First 1
+          if (-not $tls) { throw 'PE TLS directory line not found' }
+          if ($tls.Line -notmatch '^\s*0+\s+\[\s*0+\]\s+RVA \[size\] of Thread Storage Directory') {
+            throw "libssh2.dll has a non-zero PE TLS directory: $($tls.Line)"
+          }
+
+          Get-ChildItem dist/bin -File | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))" } |
+            Set-Content dist/sha256.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ssh-proxy-windows-x64-release
+          path: dist/
+          if-no-files-found: error

@@ -16,7 +16,6 @@ struct Config {
     std::string address;
     std::uint16_t port = 0;
     std::string token;
-    std::string server_fingerprint;
     unsigned heartbeat_interval = 15;
     unsigned heartbeat_timeout = 45;
     // Only loopback TCP services are in scope. No target host is accepted.

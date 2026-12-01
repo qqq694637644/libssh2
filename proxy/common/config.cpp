@@ -157,15 +157,6 @@ void exact_keys(const Section& sec, const std::set<std::string>& keys)
     }
 }
 
-bool fingerprint(const std::string& s)
-{
-    return s.size() == 64 &&
-           std::all_of(s.begin(), s.end(), [](unsigned char c) {
-               return (c >= '0' && c <= '9') ||
-                      (c >= 'a' && c <= 'f') ||
-                      (c >= 'A' && c <= 'F');
-           });
-}
 } // namespace
 
 Config parse_config(std::istream& input, Role role)
@@ -180,9 +171,7 @@ Config parse_config(std::istream& input, Role role)
     const auto& auth = section(ini, "auth");
     const auto& network = section(ini, "network");
     const auto& mappings = section(ini, "mappings");
-    exact_keys(auth, role == Role::relay ?
-                     std::set<std::string>{"token"} :
-                     std::set<std::string>{"token", "server_fingerprint"});
+    exact_keys(auth, {"token"});
     exact_keys(network, {"address", "port"});
     Config result{};
     result.role = role;
@@ -191,12 +180,6 @@ Config parse_config(std::istream& input, Role role)
        !std::all_of(result.token.begin(), result.token.end(),
                     [](unsigned char c) { return c >= 33 && c <= 126; })) {
         invalid("invalid token format or length");
-    }
-    if(role != Role::relay) {
-        result.server_fingerprint = required(auth, "server_fingerprint");
-        if(!fingerprint(result.server_fingerprint)) {
-            invalid("invalid trusted server fingerprint");
-        }
     }
     result.address = required(network, "address");
     if(!ipv4(result.address)) {
