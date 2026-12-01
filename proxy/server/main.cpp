@@ -379,7 +379,7 @@ bool initialize_channel(ChannelContext& context, Side side,
     return false;
 }
 
-bool flush_output(ChannelContext& context, ssh_session session)
+bool flush_output(ChannelContext& context)
 {
     while(!context.output.empty()) {
         const int written = ssh_channel_write(
@@ -392,12 +392,6 @@ bool flush_output(ChannelContext& context, ssh_session session)
         if(written == SSH_AGAIN) break;
         return false;
     }
-    // ssh_channel_write() may accept bytes into libssh's session output
-    // buffer while a nonblocking socket flush is still pending. Keep driving
-    // that transport buffer on every relay iteration so a quiet channel does
-    // not leave its final packet stranded indefinitely.
-    const int flushed = ssh_blocking_flush(session, 0);
-    if(flushed == SSH_ERROR) return false;
     return true;
 }
 
@@ -476,7 +470,7 @@ bool process_channel(ChannelContext& context, Side side, RelayState& relay,
         if(relay.closed(context.tunnel) && context.output.empty()) return false;
     }
 
-    if(!flush_output(context, ssh_channel_get_session(context.channel))) return false;
+    if(!flush_output(context)) return false;
     if(ssh_channel_is_closed(context.channel) || ssh_channel_is_eof(context.channel)) {
         return false;
     }
@@ -545,6 +539,10 @@ void session_worker(ssh_session session, const proxy::Config& config,
         ssh_set_blocking(session, 0);
 
         while(!stop_requested) {
+            const int handled = ssh_handle_packets(session, 0);
+            if(handled == SSH_ERROR) {
+                throw std::runtime_error("SSH packet handling failed");
+            }
             for(;;) {
                 ssh_message message = ssh_message_get(session);
                 if(!message) break;
@@ -576,6 +574,16 @@ void session_worker(ssh_session session, const proxy::Config& config,
                                    return channel.channel == nullptr;
                                }),
                 channels.end());
+
+            // Channel writes can be accepted into libssh's session buffer
+            // before the underlying socket is writable. Give the session one
+            // short bounded opportunity per loop to drain all channel output.
+            // This avoids per-channel blocking while ensuring a quiet final
+            // packet is not left queued forever.
+            const int flushed = ssh_blocking_flush(session, 10);
+            if(flushed == SSH_ERROR) {
+                throw std::runtime_error("SSH output flush failed");
+            }
 
             if(!ssh_is_connected(session)) break;
             Sleep(3);
