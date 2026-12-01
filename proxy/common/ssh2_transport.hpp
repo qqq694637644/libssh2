@@ -4,6 +4,10 @@
 
 #include "config.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include <winsock2.h>
 #include <libssh2.h>
 
