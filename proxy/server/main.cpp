@@ -364,11 +364,13 @@ bool process_channel(ChannelContext& context, Side side, RelayState& relay,
                 while(context.lines.next(line)) {
                     if(context.kind == ChannelKind::unknown) {
                         if(!initialize_channel(context, side, relay, line)) return false;
-                        const auto remainder = context.lines.take_remainder();
-                        if(context.kind == ChannelKind::data && !remainder.empty() &&
-                           !relay.push(context.tunnel, side, remainder.data(),
-                                       remainder.size())) {
-                            return false;
+                        if(context.kind == ChannelKind::data) {
+                            const auto remainder = context.lines.take_remainder();
+                            if(!remainder.empty() &&
+                               !relay.push(context.tunnel, side, remainder.data(),
+                                           remainder.size())) {
+                                return false;
+                            }
                         }
                     }
                     else if(context.kind == ChannelKind::control) {
@@ -457,6 +459,7 @@ void session_worker(ssh_session session, const proxy::Config& config,
     try {
         const long timeout = 10;
         ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout);
+        ssh_set_blocking(session, 1);
         if(ssh_handle_key_exchange(session) != SSH_OK) {
             throw std::runtime_error("SSH key exchange failed");
         }

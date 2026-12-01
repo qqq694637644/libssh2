@@ -250,6 +250,25 @@ void worker_main(std::string config_path)
             proxy::ssh2_open_channel_with_header(ssh, "CONTROL endpoint\n", error);
         if(!control) throw std::runtime_error(error);
 
+        std::vector<std::unique_ptr<Tunnel>> tunnels;
+        struct EndpointIoCleanup {
+            proxy::Ssh2Connection& ssh;
+            LIBSSH2_CHANNEL*& control;
+            std::vector<std::unique_ptr<Tunnel>>& tunnels;
+
+            void close()
+            {
+                for(auto& tunnel : tunnels) {
+                    close_socket(tunnel->socket);
+                    proxy::ssh2_close_channel(ssh, tunnel->channel);
+                }
+                tunnels.clear();
+                proxy::ssh2_close_channel(ssh, control);
+            }
+
+            ~EndpointIoCleanup() { close(); }
+        } io_cleanup{ssh, control, tunnels};
+
         for(const auto& mapping : config.mappings) {
             if(!proxy::ssh2_write_line(
                    ssh, control,
@@ -263,7 +282,6 @@ void worker_main(std::string config_path)
 
         runtime.status = LIBSSH2_PROXY_RUNNING;
         proxy::LineBuffer control_lines;
-        std::vector<std::unique_ptr<Tunnel>> tunnels;
         auto last_ping = Clock::now();
         auto last_pong = Clock::now();
 
@@ -336,11 +354,7 @@ void worker_main(std::string config_path)
         }
 
         runtime.status = LIBSSH2_PROXY_STOPPING;
-        for(auto& tunnel : tunnels) {
-            close_socket(tunnel->socket);
-            proxy::ssh2_close_channel(ssh, tunnel->channel);
-        }
-        proxy::ssh2_close_channel(ssh, control);
+        io_cleanup.close();
         runtime.status = LIBSSH2_PROXY_STOPPED;
     }
     catch(const std::exception& error) {

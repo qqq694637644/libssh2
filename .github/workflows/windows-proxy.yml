@@ -159,6 +159,17 @@ jobs:
             if ($client.ExitCode -eq 0) { throw 'client relay-disconnect exit should report failure' }
             Write-Host 'Three-end integration test passed.'
           }
+          catch {
+            Write-Host "Integration failure: $($_.Exception.Message)"
+            Get-ChildItem runtime -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -in @('.out', '.err') } |
+              Sort-Object Name |
+              ForEach-Object {
+                Write-Host "--- $($_.Name) ---"
+                Get-Content $_.FullName -ErrorAction SilentlyContinue
+              }
+            throw
+          }
           finally {
             foreach ($process in @($endpoint, $client, $server, $echo)) {
               if ($null -ne $process) {
