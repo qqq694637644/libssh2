@@ -69,7 +69,9 @@ Each INI has `[auth]`, `[network]`, `[mappings]`, and optional
 `[heartbeat]` sections.
 
 - token: 32-128 printable non-space characters.
-- network.address: explicit IPv4 unicast relay address.
+- network.address: relay bind/address. `server.exe` accepts an explicit IPv4
+  unicast address or `0.0.0.0`; client.exe and the DLL endpoint require a
+  concrete IPv4 relay address.
 - network.port: relay SSH port.
 - server mappings: service name -> authorized destination port.
 - endpoint mappings: service name -> loopback destination port.
@@ -77,10 +79,11 @@ Each INI has `[auth]`, `[network]`, `[mappings]`, and optional
 - heartbeat defaults: 15 second interval, 45 second timeout.
 - configuration is not hot-reloaded.
 
-The endpoint announces each configured service name/port after authentication.
-The relay accepts a client OPEN only when the service was explicitly approved in
-server.ini and registered by the endpoint. No caller-controlled target host or
-port is carried in the data-channel request.
+The endpoint announces every configured service name/port after authentication,
+then sends `READY`. The relay acknowledges `READY OK` only after the complete
+mapping set has been registered. The relay accepts a client OPEN only when the
+service was explicitly approved in server.ini and the endpoint is ready. No
+caller-controlled target host or port is carried in the data-channel request.
 
 ## Data-channel protocol
 
@@ -89,7 +92,8 @@ Both authenticate with the shared token using fixed usernames `access` and
 `endpoint`.
 
 Each side opens one control SSH channel for heartbeat messages. The endpoint
-also registers configured mappings on its control channel. For each local TCP
+also registers configured mappings and completes a READY handshake on its
+control channel. For each local TCP
 connection, client.exe opens a new SSH session channel and sends
 `OPEN <id> <mapping>`. The relay asks the endpoint to open the mapping; the
 endpoint connects the configured loopback service, opens a second SSH session

@@ -18,7 +18,7 @@ struct Config {
     std::string token;
     unsigned heartbeat_interval = 15;
     unsigned heartbeat_timeout = 45;
-    // Only loopback TCP services are in scope. No target host is accepted.
+    // Endpoint targets and access listeners are local TCP ports.
     // Relay: authorized service port; endpoint: service port; access: local port.
     std::map<std::string, std::uint16_t> mappings;
 };

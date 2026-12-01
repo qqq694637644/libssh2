@@ -56,7 +56,7 @@ unsigned number(const std::string& s, unsigned minimum, unsigned maximum)
     return value;
 }
 
-bool ipv4(const std::string& s)
+bool ipv4(const std::string& s, bool allow_wildcard)
 {
     unsigned octets[4] = {};
     std::size_t start = 0;
@@ -82,8 +82,14 @@ bool ipv4(const std::string& s)
             start = end + 1;
         }
     }
-    // Explicit unicast address only. Wildcards and multicast are forbidden.
-    return octets[0] != 0 && octets[0] < 224;
+    if(octets[0] >= 224) {
+        return false;
+    }
+    if(octets[0] == 0) {
+        return allow_wildcard && octets[1] == 0 && octets[2] == 0 &&
+               octets[3] == 0;
+    }
+    return true;
 }
 
 Ini read_ini(std::istream& input)
@@ -182,12 +188,14 @@ Config parse_config(std::istream& input, Role role)
         invalid("invalid token format or length");
     }
     result.address = required(network, "address");
-    if(!ipv4(result.address)) {
-        invalid("network address must be an explicit IPv4 unicast address");
+    if(!ipv4(result.address, role == Role::relay)) {
+        invalid(role == Role::relay ?
+                "relay address must be IPv4 unicast or 0.0.0.0" :
+                "network address must be an explicit IPv4 unicast address");
     }
     result.port = static_cast<std::uint16_t>(
         number(required(network, "port"), 1, 65535));
-    if(mappings.empty() || mappings.size() > 32) {
+    if(mappings.empty()) {
         invalid("invalid mapping count");
     }
     std::set<unsigned> ports;

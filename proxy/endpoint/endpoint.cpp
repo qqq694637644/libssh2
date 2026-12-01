@@ -279,11 +279,14 @@ void worker_main(std::string config_path)
                 throw std::runtime_error(error);
             }
         }
+        if(!proxy::ssh2_write_line(ssh, control, "READY\n", error)) {
+            throw std::runtime_error(error);
+        }
 
-        runtime.status = LIBSSH2_PROXY_RUNNING;
         proxy::LineBuffer control_lines;
         auto last_ping = Clock::now();
         auto last_pong = Clock::now();
+        bool relay_ready = false;
 
         while(!runtime.stop) {
             char buffer[2048];
@@ -301,7 +304,16 @@ void worker_main(std::string config_path)
                         if(words.size() == 2 && words[0] == "PONG") {
                             last_pong = Clock::now();
                         }
+                        else if(words.size() == 2 && words[0] == "READY" &&
+                                words[1] == "OK") {
+                            relay_ready = true;
+                            runtime.status = LIBSSH2_PROXY_RUNNING;
+                        }
                         else if(!words.empty() && words[0] == "OPEN") {
+                            if(!relay_ready) {
+                                throw std::runtime_error(
+                                    "relay sent OPEN before registration acknowledgement");
+                            }
                             if(!handle_open(config, ssh, control, words,
                                             tunnels, error)) {
                                 throw std::runtime_error(error);
@@ -319,6 +331,12 @@ void worker_main(std::string config_path)
 
             if(libssh2_channel_eof(control)) {
                 throw std::runtime_error("relay closed endpoint control channel");
+            }
+
+            if(!relay_ready &&
+               Clock::now() - last_pong >
+                   std::chrono::seconds(config.heartbeat_timeout)) {
+                throw std::runtime_error("relay did not acknowledge endpoint registration");
             }
 
             const auto now = Clock::now();

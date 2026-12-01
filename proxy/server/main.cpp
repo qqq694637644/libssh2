@@ -109,6 +109,7 @@ public:
         if(side == Side::access) access_connected_ = false;
         else {
             endpoint_connected_ = false;
+            endpoint_ready_ = false;
             registered_.clear();
             endpoint_commands_.clear();
         }
@@ -127,11 +128,20 @@ public:
         return true;
     }
 
+    bool finish_registration()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(registered_.size() != config_.mappings.size()) return false;
+        endpoint_ready_ = true;
+        return true;
+    }
+
     std::shared_ptr<Tunnel> open_access(const std::string& id,
                                         const std::string& mapping)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if(!proxy::protocol_atom(id) || !proxy::protocol_atom(mapping) ||
+        if(!endpoint_ready_ || !proxy::protocol_atom(id) ||
+           !proxy::protocol_atom(mapping) ||
            config_.mappings.count(mapping) == 0 ||
            registered_.count(mapping) == 0 || tunnels_.count(id) != 0) {
             return {};
@@ -232,6 +242,7 @@ private:
     std::mutex mutex_;
     bool access_connected_ = false;
     bool endpoint_connected_ = false;
+    bool endpoint_ready_ = false;
     std::set<std::string> registered_;
     std::unordered_map<std::string, std::shared_ptr<Tunnel>> tunnels_;
     std::deque<std::string> endpoint_commands_;
@@ -287,6 +298,11 @@ bool handle_control_line(ChannelContext& context, Side side,
         }
         return port >= 1 && port <= 65535 &&
                relay.register_mapping(words[1], static_cast<std::uint16_t>(port));
+    }
+
+    if(side == Side::endpoint && words[0] == "READY" && words.size() == 1) {
+        if(!relay.finish_registration()) return false;
+        return context.output.append("READY OK\n");
     }
 
     if(side == Side::endpoint && words[0] == "FAIL" && words.size() == 2) {

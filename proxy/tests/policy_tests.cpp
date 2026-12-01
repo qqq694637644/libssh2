@@ -55,6 +55,25 @@ int main()
                 "default heartbeat");
         require(access.mappings.size() == 2, "mapping count");
         std::cout << "PASS explicit authorized group and defaults\n";
+        {
+            auto wildcard = config(Role::relay, "alpha=41001\n");
+            wildcard.replace(wildcard.find("127.0.0.1"), 9, "0.0.0.0");
+            const auto relay_wildcard = parse(wildcard, Role::relay);
+            require(relay_wildcard.address == "0.0.0.0",
+                    "relay wildcard listener");
+            std::cout << "PASS relay wildcard listener\n";
+        }
+        {
+            std::string many;
+            for(unsigned i = 0; i < 64; ++i) {
+                many += "m" + std::to_string(i) + "=" +
+                        std::to_string(43000 + i) + "\n";
+            }
+            const auto expanded = parse(config(Role::access, many), Role::access);
+            require(expanded.mappings.size() == 64,
+                    "mapping count should not have an artificial 32-entry cap");
+            std::cout << "PASS mapping count is bounded by configuration size, not 32\n";
+        }
         reject([&] {
             const auto rogue = parse(config(Role::endpoint, "unknown=41001\n"), Role::endpoint);
             proxy::validate_mapping_group(relay, access, rogue);
@@ -79,7 +98,7 @@ int main()
             auto text = config(Role::access, "alpha=42001\n");
             text.replace(text.find("127.0.0.1"), 9, "0.0.0.0");
             parse(text, Role::access);
-        }, "wildcard address");
+        }, "access wildcard address");
         reject([&] { parse(config(Role::relay, "alpha=41001\n[extra]\nkey=value\n"), Role::relay); }, "unknown section");
         std::cout << "All offline policy tests passed. No sockets opened.\n";
         return 0;

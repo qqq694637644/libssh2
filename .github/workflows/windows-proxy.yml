@@ -128,7 +128,7 @@ jobs:
 
             $client = Start-Process -FilePath $env:CLIENT_EXE -ArgumentList @($clientConfig) -PassThru -RedirectStandardOutput runtime/client.out -RedirectStandardError runtime/client.err
             python proxy/tests/integration_client.py 42001 42002
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { throw "first forwarding verification failed (exit=$LASTEXITCODE)" }
 
             Set-Content -Encoding ascii $stop1 'stop'
             Wait-Process -Id $endpoint.Id -Timeout 10
@@ -144,7 +144,7 @@ jobs:
             $endpoint.Refresh()
             if ($endpoint.HasExited) { throw "endpoint restart failed: $(Get-Content runtime/endpoint2.err -Raw)" }
             python proxy/tests/integration_client.py 42001 42002
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { throw "forwarding verification after endpoint restart failed (exit=$LASTEXITCODE)" }
 
             Set-Content -Encoding ascii $stop2 'stop'
             Wait-Process -Id $endpoint.Id -Timeout 10
