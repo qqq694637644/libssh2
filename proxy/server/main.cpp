@@ -93,10 +93,6 @@ struct Tunnel {
     bool access_present = true;
     bool endpoint_present = false;
     bool closed = false;
-    bool logged_access_push = false;
-    bool logged_endpoint_push = false;
-    bool logged_access_take = false;
-    bool logged_endpoint_take = false;
 };
 
 class RelayState {
@@ -213,13 +209,6 @@ public:
         if(tunnel->closed) return false;
         auto& queue = from == Side::access ?
                       tunnel->access_to_endpoint : tunnel->endpoint_to_access;
-        bool& logged = from == Side::access ?
-                       tunnel->logged_access_push : tunnel->logged_endpoint_push;
-        if(!logged && size != 0) {
-            std::cerr << "relay DATA " << side_name(from) << "->queue "
-                      << tunnel->id << " bytes=" << size << "\n";
-            logged = true;
-        }
         if(!queue.append(data, size)) {
             tunnel->closed = true;
             return false;
@@ -233,15 +222,7 @@ public:
         std::lock_guard<std::mutex> lock(tunnel->mutex);
         auto& queue = to == Side::access ?
                       tunnel->endpoint_to_access : tunnel->access_to_endpoint;
-        auto data = queue.take(maximum);
-        bool& logged = to == Side::access ?
-                       tunnel->logged_access_take : tunnel->logged_endpoint_take;
-        if(!logged && !data.empty()) {
-            std::cerr << "relay DATA queue->" << side_name(to) << ' '
-                      << tunnel->id << " bytes=" << data.size() << "\n";
-            logged = true;
-        }
-        return data;
+        return queue.take(maximum);
     }
 
     bool closed(const std::shared_ptr<Tunnel>& tunnel)
@@ -539,10 +520,6 @@ void session_worker(ssh_session session, const proxy::Config& config,
         ssh_set_blocking(session, 0);
 
         while(!stop_requested) {
-            const int handled = ssh_handle_packets(session, 0);
-            if(handled == SSH_ERROR) {
-                throw std::runtime_error("SSH packet handling failed");
-            }
             for(;;) {
                 ssh_message message = ssh_message_get(session);
                 if(!message) break;

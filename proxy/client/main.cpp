@@ -56,8 +56,6 @@ struct Tunnel {
     bool local_eof = false;
     bool channel_eof_sent = false;
     bool dead = false;
-    bool logged_socket_input = false;
-    bool logged_channel_input = false;
 };
 
 bool would_block()
@@ -114,11 +112,6 @@ bool pump_tunnel(Tunnel& tunnel)
         for(;;) {
             const int received = recv(tunnel.socket, buffer, sizeof(buffer), 0);
             if(received > 0) {
-                if(!tunnel.logged_socket_input) {
-                    std::cerr << "client DATA local->ssh " << tunnel.id
-                              << " bytes=" << received << "\n";
-                    tunnel.logged_socket_input = true;
-                }
                 if(!tunnel.to_channel.append(buffer,
                                              static_cast<std::size_t>(received))) {
                     return false;
@@ -147,11 +140,6 @@ bool pump_tunnel(Tunnel& tunnel)
         const auto received = libssh2_channel_read(tunnel.channel,
                                                    buffer, sizeof(buffer));
         if(received > 0) {
-            if(!tunnel.logged_channel_input) {
-                std::cerr << "client DATA ssh->local " << tunnel.id
-                          << " bytes=" << received << "\n";
-                tunnel.logged_channel_input = true;
-            }
             if(!tunnel.to_socket.append(buffer,
                                         static_cast<std::size_t>(received))) {
                 return false;
