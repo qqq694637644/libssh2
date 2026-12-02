@@ -602,6 +602,23 @@ void session_worker(ssh_session session, const proxy::Config& config,
     ssh_free(session);
 }
 
+struct SessionWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic_bool> done;
+};
+
+void reap_workers(std::vector<SessionWorker>& workers)
+{
+    for(auto it = workers.begin(); it != workers.end();) {
+        if(!it->done->load()) {
+            ++it;
+            continue;
+        }
+        if(it->thread.joinable()) it->thread.join();
+        it = workers.erase(it);
+    }
+}
+
 int run(const std::string& config_path)
 {
     const auto config = load_config(config_path);
@@ -636,17 +653,28 @@ int run(const std::string& config_path)
     ssh_bind_set_blocking(bind, 0);
 
     RelayState relay(config);
-    std::vector<std::thread> workers;
+    std::vector<SessionWorker> workers;
     std::cout << "server listening on " << config.address << ':' << config.port
               << "\n";
 
     while(!stop_requested) {
+        reap_workers(workers);
         ssh_session session = ssh_new();
         if(!session) throw std::runtime_error("ssh session allocation failed");
         const int result = ssh_bind_accept(bind, session);
         if(result == SSH_OK) {
-            workers.emplace_back(session_worker, session,
-                                 std::cref(config), std::ref(relay));
+            auto done = std::make_shared<std::atomic_bool>(false);
+            workers.push_back(SessionWorker{
+                std::thread([session, &config, &relay, done] {
+                    try {
+                        session_worker(session, config, relay);
+                    }
+                    catch(...) {
+                        std::cerr << "session ended: unexpected exception\n";
+                    }
+                    done->store(true);
+                }),
+                std::move(done)});
         }
         else {
             ssh_free(session);
@@ -658,7 +686,7 @@ int run(const std::string& config_path)
     }
 
     for(auto& worker : workers) {
-        if(worker.joinable()) worker.join();
+        if(worker.thread.joinable()) worker.thread.join();
     }
     return 0;
 }
