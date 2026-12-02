@@ -224,27 +224,4 @@ Config parse_config(std::istream& input, Role role)
     return result;
 }
 
-void validate_mapping_group(const Config& relay, const Config& access,
-                            const Config& endpoint)
-{
-    if(relay.role != Role::relay || access.role != Role::access ||
-       endpoint.role != Role::endpoint) {
-        invalid("invalid group roles");
-    }
-    // Every endpoint mapping must have explicit relay approval for the same
-    // destination port. No wildcard names or caller-supplied destination.
-    for(const auto& mapping : endpoint.mappings) {
-        const auto approved = relay.mappings.find(mapping.first);
-        if(approved == relay.mappings.end() || approved->second != mapping.second) {
-            invalid("endpoint mapping is not authorized");
-        }
-    }
-    for(const auto& mapping : access.mappings) {
-        if(relay.mappings.count(mapping.first) == 0 ||
-           endpoint.mappings.count(mapping.first) == 0) {
-            invalid("access mapping is not authorized or available");
-        }
-    }
-}
-
 } // namespace proxy

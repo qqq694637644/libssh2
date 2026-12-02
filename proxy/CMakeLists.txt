@@ -28,7 +28,7 @@ if(PROXY_DEPENDENCY_PROBE)
     message(FATAL_ERROR "No supported libssh CMake target found")
   endif()
 
-  set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
   set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
   set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -53,20 +53,6 @@ if(PROXY_DEPENDENCY_PROBE)
   target_compile_features(proxy_server PRIVATE cxx_std_17)
   target_link_libraries(proxy_server PRIVATE proxy_policy ${PROXY_LIBSSH_TARGET} ws2_32)
   set_target_properties(proxy_server PROPERTIES OUTPUT_NAME server)
-
-  target_sources(libssh2_shared PRIVATE
-    endpoint/endpoint.cpp
-    common/config.cpp
-    common/ssh2_transport.cpp)
-  target_include_directories(libssh2_shared PRIVATE common endpoint)
-  target_compile_features(libssh2_shared PRIVATE cxx_std_17)
-  target_link_libraries(libssh2_shared PRIVATE ws2_32)
-
-  add_executable(proxy_endpoint_host tests/endpoint_host.cpp)
-  target_include_directories(proxy_endpoint_host PRIVATE endpoint)
-  target_compile_features(proxy_endpoint_host PRIVATE cxx_std_17)
-  target_link_libraries(proxy_endpoint_host PRIVATE ws2_32)
-  set_target_properties(proxy_endpoint_host PROPERTIES OUTPUT_NAME endpoint_host)
 
   add_executable(proxy_dependency_probe tests/dependency_probe.cpp)
   target_link_libraries(proxy_dependency_probe PRIVATE libssh2_static ${PROXY_LIBSSH_TARGET})

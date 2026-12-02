@@ -9,7 +9,7 @@
 
 namespace proxy {
 
-enum class Role { relay, access, endpoint };
+enum class Role { relay, access };
 
 struct Config {
     Role role;
@@ -18,17 +18,12 @@ struct Config {
     std::string token;
     unsigned heartbeat_interval = 15;
     unsigned heartbeat_timeout = 45;
-    // Endpoint targets and access listeners are local TCP ports.
-    // Relay: authorized service port; endpoint: service port; access: local port.
+    // Relay: authorized service port; access: local listener port.
     std::map<std::string, std::uint16_t> mappings;
 };
 
 // Throws std::runtime_error without echoing configuration values or secrets.
 Config parse_config(std::istream& input, Role role);
-
-// Offline policy validation. Authentication and transport are separate concerns.
-void validate_mapping_group(const Config& relay, const Config& access,
-                            const Config& endpoint);
 
 } // namespace proxy
 #endif

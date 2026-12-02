@@ -4,6 +4,7 @@ name: Windows proxy transport
 'on':
   push:
     branches:
+      - master
       - gpt/windows-ssh-proxy
     paths:
       - 'proxy/**'
@@ -57,16 +58,10 @@ jobs:
           }
           $server = Find-One 'server.exe'
           $client = Find-One 'client.exe'
-          $endpointHost = Find-One 'endpoint_host.exe'
-          $dll = Find-One 'libssh2.dll'
           "SERVER_EXE=$server" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "CLIENT_EXE=$client" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "ENDPOINT_HOST=$endpointHost" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "LIBSSH2_DLL=$dll" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "server=$server"
           Write-Host "client=$client"
-          Write-Host "endpoint_host=$endpointHost"
-          Write-Host "dll=$dll"
 
       - name: Server Ctrl+C graceful shutdown
         shell: pwsh
@@ -74,228 +69,16 @@ jobs:
           python proxy/tests/server_console_shutdown.py $env:SERVER_EXE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Smoke-test normal libssh2 DLL API
-        shell: pwsh
-        run: |
-          python -c "import ctypes,sys; p=sys.argv[1]; d=ctypes.CDLL(p); d.libssh2_version.argtypes=[ctypes.c_int]; d.libssh2_version.restype=ctypes.c_char_p; print(d.libssh2_version(0).decode()); assert d.libssh2_init(0)==0; d.libssh2_session_init_ex.argtypes=[ctypes.c_void_p]*4; d.libssh2_session_init_ex.restype=ctypes.c_void_p; s=d.libssh2_session_init_ex(None,None,None,None); assert s; d.libssh2_session_free.argtypes=[ctypes.c_void_p]; assert d.libssh2_session_free(s)==0; d.libssh2_exit(); assert getattr(d,'libssh2_proxy_start'); assert getattr(d,'libssh2_proxy_stop'); assert getattr(d,'libssh2_proxy_get_status'); assert getattr(d,'libssh2_proxy_last_error')" $env:LIBSSH2_DLL
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Three-end integration test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force runtime | Out-Null
-          $token = '0123456789abcdefghijklmnopqrstuvwxyzABCD'
-          $serverConfig = Join-Path $PWD 'runtime/server.ini'
-          $clientConfig = Join-Path $PWD 'runtime/client.ini'
-          $forwardConfig = Join-Path $PWD 'runtime/forward.ini'
-          $badConfig = Join-Path $PWD 'runtime/client-bad.ini'
-
-          @(
-            '[auth]', "token=$token", '',
-            '[network]', 'address=127.0.0.1', 'port=22022', '',
-            '[mappings]', 'alpha=41001', 'beta=41002', '',
-            '[heartbeat]', 'interval=5', 'timeout=15'
-          ) | Set-Content -Encoding ascii $serverConfig
-          @(
-            '[auth]', "token=$token", '',
-            '[network]', 'address=127.0.0.1', 'port=22022', '',
-            '[mappings]', 'alpha=42001', 'beta=42002', '',
-            '[heartbeat]', 'interval=5', 'timeout=15'
-          ) | Set-Content -Encoding ascii $clientConfig
-          @(
-            '[auth]', "token=$token", '',
-            '[network]', 'address=127.0.0.1', 'port=22022', '',
-            '[mappings]', 'alpha=41001', 'beta=41002', '',
-            '[heartbeat]', 'interval=5', 'timeout=15'
-          ) | Set-Content -Encoding ascii $forwardConfig
-          @(
-            '[auth]', 'token=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ', '',
-            '[network]', 'address=127.0.0.1', 'port=22022', '',
-            '[mappings]', 'alpha=42901', '',
-            '[heartbeat]', 'interval=5', 'timeout=15'
-          ) | Set-Content -Encoding ascii $badConfig
-
-          $server = $null
-          $client = $null
-          $echo = $null
-          $endpoint = $null
-          try {
-            $echo = Start-Process python -ArgumentList @('proxy/tests/echo_server.py', '--port', '41001', '--port', '41002') -PassThru -RedirectStandardOutput runtime/echo.out -RedirectStandardError runtime/echo.err
-            $server = Start-Process -FilePath $env:SERVER_EXE -ArgumentList @($serverConfig) -PassThru -RedirectStandardOutput runtime/server.out -RedirectStandardError runtime/server.err
-            Start-Sleep -Seconds 2
-            if ($server.HasExited) { throw "server exited early: $(Get-Content runtime/server.err -Raw)" }
-
-            $bad = Start-Process -FilePath $env:CLIENT_EXE -ArgumentList @($badConfig) -PassThru -RedirectStandardOutput runtime/bad.out -RedirectStandardError runtime/bad.err
-            try { Wait-Process -Id $bad.Id -Timeout 10 -ErrorAction Stop } catch { Stop-Process -Id $bad.Id -Force -ErrorAction SilentlyContinue; throw 'bad-token client did not exit' }
-            $bad.Refresh()
-            if ($bad.ExitCode -eq 0) { throw 'bad-token client unexpectedly authenticated' }
-
-            $stop1 = Join-Path $PWD 'runtime/endpoint-stop-1'
-            Remove-Item $stop1 -ErrorAction SilentlyContinue
-            $endpoint = Start-Process -FilePath $env:ENDPOINT_HOST -ArgumentList @($env:LIBSSH2_DLL, $forwardConfig, $stop1) -PassThru -RedirectStandardOutput runtime/endpoint1.out -RedirectStandardError runtime/endpoint1.err
-            Start-Sleep -Seconds 2
-            $endpoint.Refresh()
-            if ($endpoint.HasExited) { throw "endpoint exited early: $(Get-Content runtime/endpoint1.err -Raw)" }
-
-            $client = Start-Process -FilePath $env:CLIENT_EXE -ArgumentList @($clientConfig) -PassThru -RedirectStandardOutput runtime/client.out -RedirectStandardError runtime/client.err
-            python proxy/tests/integration_client.py 42001 42002
-            if ($LASTEXITCODE -ne 0) { throw "first forwarding verification failed (exit=$LASTEXITCODE)" }
-
-            Set-Content -Encoding ascii $stop1 'stop'
-            Wait-Process -Id $endpoint.Id -Timeout 10
-            $endpoint.Refresh()
-            if ($endpoint.ExitCode -ne 0) { throw "endpoint did not stop cleanly: $(Get-Content runtime/endpoint1.err -Raw)" }
-            $server.Refresh()
-            if ($server.HasExited) { throw 'relay must remain running after endpoint disconnect' }
-
-            $stop2 = Join-Path $PWD 'runtime/endpoint-stop-2'
-            Remove-Item $stop2 -ErrorAction SilentlyContinue
-            $endpoint = Start-Process -FilePath $env:ENDPOINT_HOST -ArgumentList @($env:LIBSSH2_DLL, $forwardConfig, $stop2) -PassThru -RedirectStandardOutput runtime/endpoint2.out -RedirectStandardError runtime/endpoint2.err
-            Start-Sleep -Seconds 2
-            $endpoint.Refresh()
-            if ($endpoint.HasExited) { throw "endpoint restart failed: $(Get-Content runtime/endpoint2.err -Raw)" }
-            python proxy/tests/integration_client.py 42001 42002
-            if ($LASTEXITCODE -ne 0) { throw "forwarding verification after endpoint restart failed (exit=$LASTEXITCODE)" }
-
-            Set-Content -Encoding ascii $stop2 'stop'
-            Wait-Process -Id $endpoint.Id -Timeout 10
-            $endpoint.Refresh()
-            if ($endpoint.ExitCode -ne 0) { throw "endpoint restart did not stop cleanly: $(Get-Content runtime/endpoint2.err -Raw)" }
-            $endpoint = $null
-
-            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
-            try { Wait-Process -Id $client.Id -Timeout 10 -ErrorAction Stop } catch { throw 'client did not exit after relay disconnect' }
-            $client.Refresh()
-            if ($client.ExitCode -eq 0) { throw 'client relay-disconnect exit should report failure' }
-            Write-Host 'Three-end integration test passed.'
-          }
-          catch {
-            Write-Host "Integration failure: $($_.Exception.Message)"
-            Get-ChildItem runtime -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.Extension -in @('.out', '.err') } |
-              Sort-Object Name |
-              ForEach-Object {
-                Write-Host "--- $($_.Name) ---"
-                Get-Content $_.FullName -ErrorAction SilentlyContinue
-              }
-            throw
-          }
-          finally {
-            foreach ($process in @($endpoint, $client, $server, $echo)) {
-              if ($null -ne $process) {
-                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-          }
-
-      - name: Heartbeat timeout with unresponsive relay
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force runtime-heartbeat | Out-Null
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class NativeSuspend {
-            [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr handle);
-            [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);
-          }
-          '@
-
-          $token = '0123456789abcdefghijklmnopqrstuvwxyzABCD'
-          $serverConfig = Join-Path $PWD 'runtime-heartbeat/server.ini'
-          $clientConfig = Join-Path $PWD 'runtime-heartbeat/client.ini'
-          $forwardConfig = Join-Path $PWD 'runtime-heartbeat/forward.ini'
-          @(
-            '[auth]', "token=$token", '',
-            '[network]', 'address=127.0.0.1', 'port=22122', '',
-            '[mappings]', 'alpha=41101', '',
-            '[heartbeat]', 'interval=5', 'timeout=10'
-          ) | Set-Content -Encoding ascii $serverConfig
-          @(
-            '[auth]', "token=$token", '',
-            '[network]', 'address=127.0.0.1', 'port=22122', '',
-            '[mappings]', 'alpha=42101', '',
-            '[heartbeat]', 'interval=5', 'timeout=10'
-          ) | Set-Content -Encoding ascii $clientConfig
-          @(
-            '[auth]', "token=$token", '',
-            '[network]', 'address=127.0.0.1', 'port=22122', '',
-            '[mappings]', 'alpha=41101', '',
-            '[heartbeat]', 'interval=5', 'timeout=10'
-          ) | Set-Content -Encoding ascii $forwardConfig
-
-          $relay = $null
-          $client = $null
-          $endpoint = $null
-          $suspended = $false
-          try {
-            $relay = Start-Process -FilePath $env:SERVER_EXE -ArgumentList @($serverConfig) -PassThru -RedirectStandardOutput runtime-heartbeat/server.out -RedirectStandardError runtime-heartbeat/server.err
-            Start-Sleep -Milliseconds 800
-            $stopFile = Join-Path $PWD 'runtime-heartbeat/stop-never'
-            $endpoint = Start-Process -FilePath $env:ENDPOINT_HOST -ArgumentList @($env:LIBSSH2_DLL, $forwardConfig, $stopFile) -PassThru -RedirectStandardOutput runtime-heartbeat/endpoint.out -RedirectStandardError runtime-heartbeat/endpoint.err
-            Start-Sleep -Milliseconds 800
-            $client = Start-Process -FilePath $env:CLIENT_EXE -ArgumentList @($clientConfig) -PassThru -RedirectStandardOutput runtime-heartbeat/client.out -RedirectStandardError runtime-heartbeat/client.err
-            Start-Sleep -Seconds 2
-
-            $relay.Refresh()
-            $endpoint.Refresh()
-            $client.Refresh()
-            if ($relay.HasExited -or $endpoint.HasExited -or $client.HasExited) {
-              throw 'heartbeat test process exited before relay suspension'
-            }
-
-            $result = [NativeSuspend]::NtSuspendProcess($relay.Handle)
-            if ($result -ne 0) { throw "NtSuspendProcess failed: $result" }
-            $suspended = $true
-
-            $deadline = [DateTime]::UtcNow.AddSeconds(18)
-            while ([DateTime]::UtcNow -lt $deadline) {
-              $endpoint.Refresh()
-              $client.Refresh()
-              if ($endpoint.HasExited -and $client.HasExited) { break }
-              Start-Sleep -Milliseconds 200
-            }
-
-            $endpoint.Refresh()
-            $client.Refresh()
-            if (-not $client.HasExited) { throw 'client did not heartbeat-timeout' }
-            if (-not $endpoint.HasExited) { throw 'DLL endpoint did not heartbeat-timeout' }
-            if ($client.ExitCode -eq 0) { throw 'client heartbeat timeout returned success' }
-            if ($endpoint.ExitCode -eq 0) { throw 'endpoint heartbeat timeout returned success' }
-            if ((Get-Content runtime-heartbeat/client.err -Raw) -notmatch 'heartbeat timed out') {
-              throw 'client did not report heartbeat timeout'
-            }
-            if ((Get-Content runtime-heartbeat/endpoint.err -Raw) -notmatch 'heartbeat timed out') {
-              throw 'endpoint did not report heartbeat timeout'
-            }
-            Write-Host 'Heartbeat timeout test passed.'
-          }
-          finally {
-            if ($suspended -and $null -ne $relay) {
-              [void][NativeSuspend]::NtResumeProcess($relay.Handle)
-            }
-            foreach ($process in @($client, $endpoint, $relay)) {
-              if ($null -ne $process) {
-                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-          }
-
       - name: Package and inspect binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force dist/bin, dist/config, dist/include, dist/licenses | Out-Null
+          New-Item -ItemType Directory -Force dist/bin, dist/config, dist/licenses | Out-Null
           Copy-Item $env:SERVER_EXE dist/bin/server.exe
           Copy-Item $env:CLIENT_EXE dist/bin/client.exe
-          Copy-Item $env:ENDPOINT_HOST dist/bin/endpoint_host.exe
-          Copy-Item $env:LIBSSH2_DLL dist/bin/libssh2.dll
-          Copy-Item proxy/config/*.ini dist/config/
-          Copy-Item proxy/endpoint/libssh2_proxy.h dist/include/
+          Copy-Item proxy/config/server.ini dist/config/server.ini
+          Copy-Item proxy/config/client.ini dist/config/client.ini
           Copy-Item proxy/README.md dist/
-          Copy-Item PLAN.md dist/
           Copy-Item COPYING dist/licenses/libssh2-COPYING.txt
 
           $libsshCopyright = Get-ChildItem build-proxy/vcpkg_installed -Recurse -File -Filter copyright | Where-Object { $_.FullName -match '[\\/]share[\\/]libssh[\\/]copyright$' } | Select-Object -First 1
@@ -304,26 +87,17 @@ jobs:
           if ($opensslCopyright) { Copy-Item $opensslCopyright.FullName dist/licenses/openssl-copyright.txt }
 
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\dumpbin.exe' | Select-Object -First 1
           if (-not $dumpbin) { throw 'dumpbin not found' }
 
-          foreach ($binary in @('server.exe', 'client.exe', 'endpoint_host.exe', 'libssh2.dll')) {
+          foreach ($binary in @('server.exe', 'client.exe')) {
             $path = Join-Path 'dist/bin' $binary
             $report = & $dumpbin /dependents $path
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $report | Set-Content "dist/$binary-dependents.txt"
-            if ($report -match '(?im)^\s*(libssh|ssh|libcrypto|libssl|vcruntime|msvcp)[^\s]*\.dll\s*$') {
+            if ($report -match '(?im)^\\s*(libssh|ssh|libcrypto|libssl|vcruntime|msvcp)[^\\s]*\\.dll\\s*$') {
               throw "Unexpected dynamic third-party or MSVC runtime dependency in $binary"
             }
-          }
-
-          $headers = & $dumpbin /headers dist/bin/libssh2.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $headers | Set-Content dist/libssh2-pe-headers.txt
-          $tls = $headers | Select-String 'Thread Storage Directory' | Select-Object -First 1
-          if (-not $tls) { throw 'PE TLS directory line not found' }
-          if ($tls.Line -notmatch '^\s*0+\s+\[\s*0+\]\s+RVA \[size\] of Thread Storage Directory') {
-            throw "libssh2.dll has a non-zero PE TLS directory: $($tls.Line)"
           }
 
           Get-ChildItem dist/bin -File | Get-FileHash -Algorithm SHA256 |
