@@ -36,8 +36,12 @@ BOOL WINAPI console_handler(DWORD signal)
 {
     if(signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT ||
        signal == CTRL_CLOSE_EVENT || signal == CTRL_SHUTDOWN_EVENT) {
-        stop_requested = true;
-        return TRUE;
+        // The first console signal requests an orderly shutdown. If shutdown
+        // itself ever gets stuck, a second Ctrl+C/Ctrl+Break deliberately
+        // falls through to the Windows default handler instead of swallowing
+        // the signal forever.
+        const bool already_stopping = stop_requested.exchange(true);
+        return already_stopping ? FALSE : TRUE;
     }
     return FALSE;
 }
@@ -137,10 +141,17 @@ public:
     bool finish_registration()
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if(registered_.size() != config_.mappings.size()) return false;
+        // An endpoint may expose only a subset of the configured mappings:
+        // the C2 plugin registers exactly one (the one the operator picked),
+        // while server.ini can list several. Requiring a full set made every
+        // partial registration fail and tore the control channel down, which
+        // the client saw as "relay control channel read failed".
+        // Requiring at least one keeps the "nothing registered is not ready"
+        // guarantee that the heartbeat timeout relies on.
+        if(registered_.empty()) return false;
         endpoint_ready_ = true;
         std::cerr << "relay endpoint registration ready (" << registered_.size()
-                  << " mappings)\n";
+                  << " of " << config_.mappings.size() << " mappings)\n";
         return true;
     }
 
@@ -458,15 +469,34 @@ bool process_channel(ChannelContext& context, Side side, RelayState& relay,
     return true;
 }
 
+bool perform_key_exchange(ssh_session session)
+{
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    while(!stop_requested && Clock::now() < deadline) {
+        const int result = ssh_handle_key_exchange(session);
+        if(result == SSH_OK) return true;
+        if(result != SSH_AGAIN || !ssh_is_connected(session)) return false;
+        Sleep(3);
+    }
+    return false;
+}
+
 bool authenticate(ssh_session session, const proxy::Config& config,
                   RelayState& relay, Side& side)
 {
     ssh_set_auth_methods(session, SSH_AUTH_METHOD_PASSWORD);
-    for(int attempts = 0; attempts < 8 && !stop_requested; ++attempts) {
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    int attempts = 0;
+    while(attempts < 8 && !stop_requested && Clock::now() < deadline) {
         ssh_message message = ssh_message_get(session);
-        if(!message) return false;
+        if(!message) {
+            if(!ssh_is_connected(session)) return false;
+            Sleep(3);
+            continue;
+        }
         if(ssh_message_type(message) == SSH_REQUEST_AUTH &&
            ssh_message_subtype(message) == SSH_AUTH_METHOD_PASSWORD) {
+            ++attempts;
             const char* user = ssh_message_auth_user(message);
             const char* password = ssh_message_auth_password(message);
             bool role_ok = false;
@@ -509,81 +539,91 @@ void session_worker(ssh_session session, const proxy::Config& config,
     try {
         const long timeout = 10;
         ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout);
-        ssh_set_blocking(session, 1);
-        if(ssh_handle_key_exchange(session) != SSH_OK) {
-            throw std::runtime_error("SSH key exchange failed");
-        }
-        if(!authenticate(session, config, relay, side)) {
-            throw std::runtime_error("authentication failed");
-        }
-        claimed = true;
         ssh_set_blocking(session, 0);
-        bool control_established = false;
-        const auto control_deadline =
-            Clock::now() + std::chrono::seconds(config.heartbeat_timeout);
-
-        while(!stop_requested) {
-            for(;;) {
-                ssh_message message = ssh_message_get(session);
-                if(!message) break;
-                if(ssh_message_type(message) == SSH_REQUEST_CHANNEL_OPEN &&
-                   ssh_message_subtype(message) == SSH_CHANNEL_SESSION) {
-                    ssh_channel channel =
-                        ssh_message_channel_request_open_reply_accept(message);
-                    ssh_message_free(message);
-                    if(channel) channels.push_back(ChannelContext{channel});
-                    continue;
-                }
-                ssh_message_reply_default(message);
-                ssh_message_free(message);
+        if(!perform_key_exchange(session)) {
+            if(!stop_requested) {
+                throw std::runtime_error("SSH key exchange failed");
             }
+        }
+        else if(!stop_requested) {
+            if(!authenticate(session, config, relay, side)) {
+                if(!stop_requested) {
+                    throw std::runtime_error("authentication failed");
+                }
+            }
+            else {
+                claimed = true;
+            }
+        }
 
-            for(auto& channel : channels) {
-                bool keep = true;
-                if(channel.channel) {
-                    keep = process_channel(channel, side, relay,
-                                           config.heartbeat_timeout);
-                    if(channel.kind == ChannelKind::control) {
-                        control_established = true;
+        if(claimed && !stop_requested) {
+            bool control_established = false;
+            const auto control_deadline =
+                Clock::now() + std::chrono::seconds(config.heartbeat_timeout);
+
+            while(!stop_requested) {
+                for(;;) {
+                    ssh_message message = ssh_message_get(session);
+                    if(!message) break;
+                    if(ssh_message_type(message) == SSH_REQUEST_CHANNEL_OPEN &&
+                       ssh_message_subtype(message) == SSH_CHANNEL_SESSION) {
+                        ssh_channel channel =
+                            ssh_message_channel_request_open_reply_accept(message);
+                        ssh_message_free(message);
+                        if(channel) channels.push_back(ChannelContext{channel});
+                        continue;
+                    }
+                    ssh_message_reply_default(message);
+                    ssh_message_free(message);
+                }
+
+                for(auto& channel : channels) {
+                    bool keep = true;
+                    if(channel.channel) {
+                        keep = process_channel(channel, side, relay,
+                                               config.heartbeat_timeout);
+                        if(channel.kind == ChannelKind::control) {
+                            control_established = true;
+                        }
+                    }
+                    if(channel.channel && !keep) {
+                        if(channel.tunnel) relay.close_side(channel.tunnel, side);
+                        ssh_channel_close(channel.channel);
+                        ssh_channel_free(channel.channel);
+                        channel.channel = nullptr;
                     }
                 }
-                if(channel.channel && !keep) {
-                    if(channel.tunnel) relay.close_side(channel.tunnel, side);
-                    ssh_channel_close(channel.channel);
-                    ssh_channel_free(channel.channel);
-                    channel.channel = nullptr;
+                channels.erase(
+                    std::remove_if(channels.begin(), channels.end(),
+                                   [](const ChannelContext& channel) {
+                                       return channel.channel == nullptr;
+                                   }),
+                    channels.end());
+
+                const bool control_alive =
+                    std::any_of(channels.begin(), channels.end(),
+                                [](const ChannelContext& channel) {
+                                    return channel.channel &&
+                                           channel.kind == ChannelKind::control;
+                                });
+                if(control_established && !control_alive) break;
+                if(!control_established && Clock::now() >= control_deadline) {
+                    throw std::runtime_error("control channel setup timed out");
                 }
-            }
-            channels.erase(
-                std::remove_if(channels.begin(), channels.end(),
-                               [](const ChannelContext& channel) {
-                                   return channel.channel == nullptr;
-                               }),
-                channels.end());
 
-            const bool control_alive =
-                std::any_of(channels.begin(), channels.end(),
-                            [](const ChannelContext& channel) {
-                                return channel.channel &&
-                                       channel.kind == ChannelKind::control;
-                            });
-            if(control_established && !control_alive) break;
-            if(!control_established && Clock::now() >= control_deadline) {
-                throw std::runtime_error("control channel setup timed out");
-            }
+                // Channel writes can be accepted into libssh's session buffer
+                // before the underlying socket is writable. Give the session one
+                // short bounded opportunity per loop to drain all channel output.
+                // This avoids per-channel blocking while ensuring a quiet final
+                // packet is not left queued forever.
+                const int flushed = ssh_blocking_flush(session, 10);
+                if(flushed == SSH_ERROR) {
+                    throw std::runtime_error("SSH output flush failed");
+                }
 
-            // Channel writes can be accepted into libssh's session buffer
-            // before the underlying socket is writable. Give the session one
-            // short bounded opportunity per loop to drain all channel output.
-            // This avoids per-channel blocking while ensuring a quiet final
-            // packet is not left queued forever.
-            const int flushed = ssh_blocking_flush(session, 10);
-            if(flushed == SSH_ERROR) {
-                throw std::runtime_error("SSH output flush failed");
+                if(!ssh_is_connected(session)) break;
+                Sleep(3);
             }
-
-            if(!ssh_is_connected(session)) break;
-            Sleep(3);
         }
     }
     catch(const std::exception& error) {
@@ -654,11 +694,30 @@ int run(const std::string& config_path)
 
     RelayState relay(config);
     std::vector<SessionWorker> workers;
+    const socket_t listen_socket = ssh_bind_get_fd(bind);
+    if(listen_socket == INVALID_SOCKET) {
+        throw std::runtime_error("cannot get relay listen socket");
+    }
     std::cout << "server listening on " << config.address << ':' << config.port
               << "\n";
 
     while(!stop_requested) {
         reap_workers(workers);
+
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(listen_socket, &read_set);
+        timeval wait_time{};
+        wait_time.tv_sec = 0;
+        wait_time.tv_usec = 100000;
+        const int ready = select(0, &read_set, nullptr, nullptr, &wait_time);
+        if(ready == SOCKET_ERROR) {
+            if(stop_requested) break;
+            throw std::runtime_error("relay listen socket wait failed");
+        }
+        if(stop_requested) break;
+        if(ready == 0 || !FD_ISSET(listen_socket, &read_set)) continue;
+
         ssh_session session = ssh_new();
         if(!session) throw std::runtime_error("ssh session allocation failed");
         const int result = ssh_bind_accept(bind, session);
@@ -682,19 +741,27 @@ int run(const std::string& config_path)
                 Sleep(25);
             }
         }
-        Sleep(10);
     }
 
+    std::cerr << "server stopping...\n";
     for(auto& worker : workers) {
         if(worker.thread.joinable()) worker.thread.join();
     }
+    std::cerr << "server stopped\n";
     return 0;
 }
 } // namespace
 
 int main(int argc, char** argv)
 {
-    SetConsoleCtrlHandler(console_handler, TRUE);
+    // A parent process can mark Ctrl+C as ignored, and that flag is inherited
+    // by child processes. Explicitly clear it before installing our handler so
+    // launching from PowerShell/another host cannot silently disable Ctrl+C.
+    SetConsoleCtrlHandler(nullptr, FALSE);
+    if(!SetConsoleCtrlHandler(console_handler, TRUE)) {
+        std::cerr << "server error: cannot register console control handler\n";
+        return 1;
+    }
     if(argc != 2) {
         std::cerr << "usage: server.exe server.ini\n";
         return 2;

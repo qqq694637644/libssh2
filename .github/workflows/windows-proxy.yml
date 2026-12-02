@@ -68,6 +68,12 @@ jobs:
           Write-Host "endpoint_host=$endpointHost"
           Write-Host "dll=$dll"
 
+      - name: Server Ctrl+C graceful shutdown
+        shell: pwsh
+        run: |
+          python proxy/tests/server_console_shutdown.py $env:SERVER_EXE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Smoke-test normal libssh2 DLL API
         shell: pwsh
         run: |
