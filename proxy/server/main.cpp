@@ -518,6 +518,9 @@ void session_worker(ssh_session session, const proxy::Config& config,
         }
         claimed = true;
         ssh_set_blocking(session, 0);
+        bool control_established = false;
+        const auto control_deadline =
+            Clock::now() + std::chrono::seconds(config.heartbeat_timeout);
 
         while(!stop_requested) {
             for(;;) {
@@ -536,9 +539,15 @@ void session_worker(ssh_session session, const proxy::Config& config,
             }
 
             for(auto& channel : channels) {
-                if(channel.channel &&
-                   !process_channel(channel, side, relay,
-                                    config.heartbeat_timeout)) {
+                bool keep = true;
+                if(channel.channel) {
+                    keep = process_channel(channel, side, relay,
+                                           config.heartbeat_timeout);
+                    if(channel.kind == ChannelKind::control) {
+                        control_established = true;
+                    }
+                }
+                if(channel.channel && !keep) {
                     if(channel.tunnel) relay.close_side(channel.tunnel, side);
                     ssh_channel_close(channel.channel);
                     ssh_channel_free(channel.channel);
@@ -551,6 +560,17 @@ void session_worker(ssh_session session, const proxy::Config& config,
                                    return channel.channel == nullptr;
                                }),
                 channels.end());
+
+            const bool control_alive =
+                std::any_of(channels.begin(), channels.end(),
+                            [](const ChannelContext& channel) {
+                                return channel.channel &&
+                                       channel.kind == ChannelKind::control;
+                            });
+            if(control_established && !control_alive) break;
+            if(!control_established && Clock::now() >= control_deadline) {
+                throw std::runtime_error("control channel setup timed out");
+            }
 
             // Channel writes can be accepted into libssh's session buffer
             // before the underlying socket is writable. Give the session one

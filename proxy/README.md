@@ -123,6 +123,7 @@ The workflow builds and validates:
 - endpoint stop/unload and manual endpoint reconnect
 - relay staying alive after endpoint disconnect
 - client exit after relay disconnect
+- client and DLL endpoint heartbeat timeout when relay stays connected but stops responding
 - no third-party/MSVC runtime DLL dependency in delivered binaries
 - zero PE Thread Storage Directory for libssh2.dll
 - SHA-256 hashes for delivered binaries

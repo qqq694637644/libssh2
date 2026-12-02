@@ -193,6 +193,36 @@ bool read_control(LIBSSH2_CHANNEL* control, proxy::LineBuffer& lines,
     return true;
 }
 
+bool flush_control(LIBSSH2_CHANNEL* control, proxy::ByteQueue& output,
+                   std::string& error)
+{
+    while(!output.empty()) {
+        const auto written = libssh2_channel_write(
+            control, output.data(), output.contiguous_size());
+        if(written > 0) {
+            output.consume(static_cast<std::size_t>(written));
+            continue;
+        }
+        if(written == 0 || written == LIBSSH2_ERROR_EAGAIN) return true;
+        error = "control channel write failed (" +
+                std::to_string(written) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool queue_ping(proxy::ByteQueue& output, Clock::time_point now,
+                std::string& error)
+{
+    const auto value = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now.time_since_epoch()).count();
+    if(!output.append("PING " + std::to_string(value) + "\n")) {
+        error = "control output queue exceeded limit";
+        return false;
+    }
+    return true;
+}
+
 int run(const std::string& config_path)
 {
     const auto config = load_config(config_path);
@@ -240,6 +270,7 @@ int run(const std::string& config_path)
     std::vector<std::unique_ptr<Tunnel>> tunnels;
     std::uint64_t next_id = 1;
     proxy::LineBuffer control_lines;
+    proxy::ByteQueue control_output;
     auto last_ping = Clock::now();
     auto last_pong = Clock::now();
     bool endpoint_ready = false;
@@ -254,13 +285,13 @@ int run(const std::string& config_path)
         }
         const auto now = Clock::now();
         if(now - last_ping >= std::chrono::seconds(config.heartbeat_interval)) {
-            const auto value = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   now.time_since_epoch()).count();
-            if(!proxy::ssh2_write_line(ssh, control,
-                                       "PING " + std::to_string(value) + "\n", error)) {
+            if(!queue_ping(control_output, now, error)) {
                 throw std::runtime_error(error);
             }
             last_ping = now;
+        }
+        if(!flush_control(control, control_output, error)) {
+            throw std::runtime_error(error);
         }
         if(now >= ready_deadline ||
            now - last_pong >= std::chrono::seconds(config.heartbeat_timeout)) {
@@ -279,13 +310,13 @@ int run(const std::string& config_path)
 
         const auto now = Clock::now();
         if(now - last_ping >= std::chrono::seconds(config.heartbeat_interval)) {
-            const auto value = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   now.time_since_epoch()).count();
-            if(!proxy::ssh2_write_line(ssh, control,
-                                       "PING " + std::to_string(value) + "\n", error)) {
+            if(!queue_ping(control_output, now, error)) {
                 throw std::runtime_error(error);
             }
             last_ping = now;
+        }
+        if(!flush_control(control, control_output, error)) {
+            throw std::runtime_error(error);
         }
         if(now - last_pong >= std::chrono::seconds(config.heartbeat_timeout)) {
             throw std::runtime_error("relay heartbeat timed out");

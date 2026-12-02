@@ -77,6 +77,8 @@ bool write_all(LIBSSH2_CHANNEL* channel, const char* data, std::size_t size,
     return true;
 }
 
+constexpr long kCleanupTimeoutMs = 1000;
+
 } // namespace
 
 bool winsock_start(std::string& error)
@@ -201,6 +203,7 @@ bool ssh2_connect(Ssh2Connection& connection, const Config& config,
 void ssh2_disconnect(Ssh2Connection& connection)
 {
     if(connection.session) {
+        libssh2_session_set_timeout(connection.session, kCleanupTimeoutMs);
         libssh2_session_set_blocking(connection.session, 1);
         libssh2_session_disconnect(connection.session, "proxy shutdown");
         libssh2_session_free(connection.session);
@@ -246,11 +249,15 @@ bool ssh2_write_line(Ssh2Connection& connection, LIBSSH2_CHANNEL* channel,
 void ssh2_close_channel(Ssh2Connection& connection, LIBSSH2_CHANNEL*& channel)
 {
     if(!channel) return;
+    const long previous_timeout =
+        libssh2_session_get_timeout(connection.session);
+    libssh2_session_set_timeout(connection.session, kCleanupTimeoutMs);
     libssh2_session_set_blocking(connection.session, 1);
     libssh2_channel_send_eof(channel);
     libssh2_channel_close(channel);
     libssh2_channel_free(channel);
     libssh2_session_set_blocking(connection.session, 0);
+    libssh2_session_set_timeout(connection.session, previous_timeout);
     channel = nullptr;
 }
 

@@ -172,9 +172,35 @@ std::vector<std::string> split_words(const std::string& line)
     return words;
 }
 
+bool queue_control(proxy::ByteQueue& output, const std::string& line,
+                   std::string& error)
+{
+    if(output.append(line)) return true;
+    error = "control output queue exceeded limit";
+    return false;
+}
+
+bool flush_control(LIBSSH2_CHANNEL* control, proxy::ByteQueue& output,
+                   std::string& error)
+{
+    while(!output.empty()) {
+        const auto written = libssh2_channel_write(
+            control, output.data(), output.contiguous_size());
+        if(written > 0) {
+            output.consume(static_cast<std::size_t>(written));
+            continue;
+        }
+        if(written == 0 || written == LIBSSH2_ERROR_EAGAIN) return true;
+        error = "control channel write failed (" +
+                std::to_string(written) + ")";
+        return false;
+    }
+    return true;
+}
+
 bool handle_open(const proxy::Config& config,
                  proxy::Ssh2Connection& ssh,
-                 LIBSSH2_CHANNEL* control,
+                  proxy::ByteQueue& control_output,
                  const std::vector<std::string>& words,
                  std::vector<std::unique_ptr<Tunnel>>& tunnels,
                  std::string& error)
@@ -186,16 +212,14 @@ bool handle_open(const proxy::Config& config,
     }
     const auto mapping = config.mappings.find(words[2]);
     if(mapping == config.mappings.end()) {
-        return proxy::ssh2_write_line(ssh, control,
-                                      "FAIL " + words[1] + "\n", error);
+        return queue_control(control_output,
+                             "FAIL " + words[1] + "\n", error);
     }
 
     SOCKET target = proxy::connect_loopback(mapping->second, error);
     if(target == INVALID_SOCKET) {
-        std::string ignored;
-        proxy::ssh2_write_line(ssh, control,
-                               "FAIL " + words[1] + "\n", ignored);
-        return true;
+        return queue_control(control_output,
+                             "FAIL " + words[1] + "\n", error);
     }
     if(!proxy::socket_nonblocking(target, error)) {
         closesocket(target);
@@ -211,10 +235,8 @@ bool handle_open(const proxy::Config& config,
         ssh, "ATTACH " + tunnel->id + "\n", error);
     if(!tunnel->channel) {
         close_socket(tunnel->socket);
-        std::string ignored;
-        proxy::ssh2_write_line(ssh, control,
-                               "FAIL " + tunnel->id + "\n", ignored);
-        return true;
+        return queue_control(control_output,
+                             "FAIL " + tunnel->id + "\n", error);
     }
     std::cerr << "endpoint ATTACH " << tunnel->id << "\n";
     tunnels.push_back(std::move(tunnel));
@@ -289,6 +311,7 @@ void worker_main(std::string config_path)
         std::cerr << "endpoint registration sent; waiting for READY OK\n";
 
         proxy::LineBuffer control_lines;
+        proxy::ByteQueue control_output;
         auto last_ping = Clock::now();
         auto last_pong = Clock::now();
         bool relay_ready = false;
@@ -320,7 +343,7 @@ void worker_main(std::string config_path)
                                 throw std::runtime_error(
                                     "relay sent OPEN before registration acknowledgement");
                             }
-                            if(!handle_open(config, ssh, control, words,
+                            if(!handle_open(config, ssh, control_output, words,
                                             tunnels, error)) {
                                 throw std::runtime_error(error);
                             }
@@ -350,12 +373,15 @@ void worker_main(std::string config_path)
                 const auto value =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         now.time_since_epoch()).count();
-                if(!proxy::ssh2_write_line(
-                       ssh, control,
+                if(!queue_control(
+                       control_output,
                        "PING " + std::to_string(value) + "\n", error)) {
                     throw std::runtime_error(error);
                 }
                 last_ping = now;
+            }
+            if(!flush_control(control, control_output, error)) {
+                throw std::runtime_error(error);
             }
             if(now - last_pong >= std::chrono::seconds(config.heartbeat_timeout)) {
                 throw std::runtime_error("relay heartbeat timed out");
